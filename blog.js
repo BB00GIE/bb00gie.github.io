@@ -17,6 +17,7 @@ const updateFormHeading = document.querySelector('#update-form-heading');
 const cancelUpdate = document.querySelector('#update-cancel');
 const submitButton = updateForm?.querySelector('button[type="submit"]');
 const publishFeedback = document.querySelector('#publish-feedback');
+const portfolioApi = window.PortfolioApi;
 const supabaseConfig = window.SUPABASE_CONFIG;
 const supabaseClient = window.supabase && supabaseConfig && !supabaseConfig.url.includes('YOUR-PROJECT')
   ? window.supabase.createClient(supabaseConfig.url, supabaseConfig.anonKey)
@@ -26,14 +27,32 @@ let isAllowedPublisher = false;
 let editingUpdate = null;
 
 const getUpdates = async () => {
-  if (!supabaseClient || !repositoryName) return [];
-  const { data, error } = await supabaseClient
-    .from('project_updates')
-    .select('id, repo_full_name, title, body, image_url, created_at')
-    .like('repo_full_name', `${repositoryName}%`)
-    .order('created_at', { ascending: false });
-  if (error) throw error;
-  return data.filter((update) => update.repo_full_name === repositoryName || update.repo_full_name.startsWith(`${repositoryName}_`));
+  if (!repositoryName) return [];
+
+  // 1. Try Cloudflare Pages / API first
+  if (portfolioApi) {
+    try {
+      const data = await portfolioApi.projects.list(repositoryName);
+      if (Array.isArray(data)) {
+        return data.filter((update) => update.repo_full_name === repositoryName || update.repo_full_name.startsWith(`${repositoryName}_`));
+      }
+    } catch (_) {
+      // Fall through to Supabase
+    }
+  }
+
+  // 2. Supabase fallback
+  if (supabaseClient) {
+    const { data, error } = await supabaseClient
+      .from('project_updates')
+      .select('id, repo_full_name, title, body, image_url, created_at')
+      .like('repo_full_name', `${repositoryName}%`)
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+    return data.filter((update) => update.repo_full_name === repositoryName || update.repo_full_name.startsWith(`${repositoryName}_`));
+  }
+
+  return [];
 };
 
 const renderUpdates = async () => {
@@ -195,12 +214,22 @@ const beginEdit = (update) => {
 const deleteUpdate = async (update) => {
   if (!window.confirm(`Delete "${update.title}"?`)) return;
   try {
-    const { error } = await supabaseClient.from('project_updates').delete().eq('id', update.id);
-    if (error) throw error;
-    const imagePath = imagePathFromUrl(update.image_url);
-    if (imagePath) await supabaseClient.storage.from('project-updates').remove([decodeURIComponent(imagePath)]);
-    if (editingUpdate?.id === update.id) resetUpdateForm();
-    renderUpdates();
+    if (portfolioApi && isAllowedPublisher) {
+      await portfolioApi.projects.delete(update.id);
+      if (editingUpdate?.id === update.id) resetUpdateForm();
+      renderUpdates();
+      return;
+    }
+
+    if (supabaseClient) {
+      const { error } = await supabaseClient.from('project_updates').delete().eq('id', update.id);
+      if (error) throw error;
+      const imagePath = imagePathFromUrl(update.image_url);
+      if (imagePath) await supabaseClient.storage.from('project-updates').remove([decodeURIComponent(imagePath)]);
+      if (editingUpdate?.id === update.id) resetUpdateForm();
+      renderUpdates();
+      return;
+    }
   } catch (error) {
     accessMessage.hidden = false;
     accessMessage.textContent = 'This update could not be deleted. Please try again.';
@@ -234,9 +263,32 @@ const loadProject = async () => {
 const updateAuthUi = async (session) => {
   currentSession = session;
   isAllowedPublisher = false;
+
+  // 1. Check Cloudflare Pages session if portfolioApi is active
+  if (portfolioApi) {
+    try {
+      const me = await portfolioApi.auth.getMe();
+      if (me.authenticated && me.user) {
+        currentSession = { user: me.user };
+        isAllowedPublisher = Boolean(me.isAllowedAuthor);
+        authStatus.textContent = `Signed in as ${me.user.login || me.user.name || 'your account'}.`;
+        signIn.hidden = true;
+        signOut.hidden = false;
+        updateForm.hidden = !isAllowedPublisher;
+        accessMessage.hidden = isAllowedPublisher;
+        accessMessage.textContent = isAllowedPublisher ? '' : 'Your account can read updates but is not on the publishing allowlist.';
+        renderUpdates();
+        return;
+      }
+    } catch (_) {
+      // Fall through to Supabase
+    }
+  }
+
+  // 2. Supabase auth handling
   if (!session) {
-    authStatus.textContent = supabaseClient ? 'Sign in to publish project updates.' : 'Supabase is not configured yet.';
-    signIn.hidden = !supabaseClient;
+    authStatus.textContent = (portfolioApi || supabaseClient) ? 'Sign in to publish project updates.' : 'Backend is not configured yet.';
+    signIn.hidden = false;
     signOut.hidden = true;
     updateForm.hidden = true;
     resetUpdateForm();
@@ -248,19 +300,21 @@ const updateAuthUi = async (session) => {
   authStatus.textContent = `Signed in as ${session.user.user_metadata?.user_name || session.user.email || 'your account'}.`;
   signIn.hidden = true;
   signOut.hidden = false;
-  const { data: allowedAuthor, error: accessError } = await supabaseClient
-    .from('allowed_authors')
-    .select('user_id')
-    .eq('user_id', session.user.id)
-    .maybeSingle();
-  if (accessError) {
-    updateForm.hidden = true;
-    accessMessage.hidden = false;
-    accessMessage.textContent = 'Publisher access could not be checked. Run the allowed_authors policy in Supabase.';
-    renderUpdates();
-    return;
+  if (supabaseClient) {
+    const { data: allowedAuthor, error: accessError } = await supabaseClient
+      .from('allowed_authors')
+      .select('user_id')
+      .eq('user_id', session.user.id)
+      .maybeSingle();
+    if (accessError) {
+      updateForm.hidden = true;
+      accessMessage.hidden = false;
+      accessMessage.textContent = 'Publisher access could not be checked. Run the allowed_authors policy in Supabase.';
+      renderUpdates();
+      return;
+    }
+    isAllowedPublisher = Boolean(allowedAuthor);
   }
-  isAllowedPublisher = Boolean(allowedAuthor);
   updateForm.hidden = !isAllowedPublisher;
   accessMessage.hidden = isAllowedPublisher;
   accessMessage.textContent = 'Your account can read updates but is not on the publishing allowlist.';
@@ -268,14 +322,25 @@ const updateAuthUi = async (session) => {
 };
 
 signIn?.addEventListener('click', async () => {
-  await supabaseClient.auth.signInWithOAuth({
-    provider: 'github',
-    options: { redirectTo: window.location.href }
-  });
+  if (portfolioApi) {
+    portfolioApi.auth.signIn();
+    return;
+  }
+  if (supabaseClient) {
+    await supabaseClient.auth.signInWithOAuth({
+      provider: 'github',
+      options: { redirectTo: window.location.href }
+    });
+  }
 });
 
 signOut?.addEventListener('click', async () => {
-  await supabaseClient.auth.signOut();
+  if (portfolioApi) {
+    await portfolioApi.auth.signOut();
+  }
+  if (supabaseClient) {
+    await supabaseClient.auth.signOut();
+  }
   updateAuthUi(null);
 });
 
@@ -328,6 +393,26 @@ updateForm?.addEventListener('submit', (event) => {
     let imageUrl = editingUpdate?.image_url || null;
     let imagePath = null;
     try {
+      // 1. Cloudflare Pages / API workflow
+      if (portfolioApi && isAllowedPublisher) {
+        if (image?.size) {
+          const uploadRes = await portfolioApi.media.upload(image);
+          imageUrl = uploadRes.url;
+        }
+        const updateData = { title, body: body || null, image_url: imageUrl, repo_full_name: repositoryName };
+        if (editingUpdate) {
+          await portfolioApi.projects.update(editingUpdate.id, updateData);
+        } else {
+          await portfolioApi.projects.create(updateData);
+        }
+        resetUpdateForm();
+        submitButton.disabled = false;
+        submitButton.removeAttribute('aria-busy');
+        renderUpdates();
+        return;
+      }
+
+      // 2. Supabase fallback workflow
       if (image?.size) {
         imagePath = `${currentSession.user.id}/${crypto.randomUUID()}-${image.name}`;
         const { error: uploadError } = await supabaseClient.storage
@@ -348,7 +433,7 @@ updateForm?.addEventListener('submit', (event) => {
         if (oldImagePath) await supabaseClient.storage.from('project-updates').remove([decodeURIComponent(oldImagePath)]);
       }
     } catch (error) {
-      if (imagePath) await supabaseClient.storage.from('project-updates').remove([imagePath]);
+      if (imagePath && supabaseClient) await supabaseClient.storage.from('project-updates').remove([imagePath]);
       accessMessage.hidden = false;
       accessMessage.textContent = 'This update could not be published. Check the image and try again.';
       submitButton.disabled = false;
@@ -363,11 +448,24 @@ updateForm?.addEventListener('submit', (event) => {
   publishUpdate();
 });
 
-if (supabaseClient) {
-  supabaseClient.auth.getSession().then(({ data: { session } }) => updateAuthUi(session));
-  supabaseClient.auth.onAuthStateChange((_event, session) => updateAuthUi(session));
-} else {
-  updateAuthUi(null);
-}
+// Initialize authentication
+(async () => {
+  if (portfolioApi) {
+    try {
+      const me = await portfolioApi.auth.getMe();
+      if (me.authenticated) {
+        await updateAuthUi(null);
+        return;
+      }
+    } catch (_) {}
+  }
+
+  if (supabaseClient) {
+    supabaseClient.auth.getSession().then(({ data: { session } }) => updateAuthUi(session));
+    supabaseClient.auth.onAuthStateChange((_event, session) => updateAuthUi(session));
+  } else {
+    updateAuthUi(null);
+  }
+})();
 
 loadProject();

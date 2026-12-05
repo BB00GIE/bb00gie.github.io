@@ -1,3 +1,4 @@
+const portfolioApi = window.PortfolioApi;
 const supabaseConfig = window.SUPABASE_CONFIG;
 const supabaseClient = window.supabase && supabaseConfig && !supabaseConfig.url.includes('YOUR-PROJECT')
   ? window.supabase.createClient(supabaseConfig.url, supabaseConfig.anonKey)
@@ -128,7 +129,7 @@ const renderProjects = (projects, previewProjects = null) => {
 };
 
 const loadExperience = async () => {
-  if (!supabaseClient || !experienceTarget) return;
+  if (!experienceTarget) return;
   const preview = new URLSearchParams(window.location.search).has('preview')
     ? JSON.parse(localStorage.getItem('resumePreview') || 'null')
     : null;
@@ -137,15 +138,38 @@ const loadExperience = async () => {
     renderProjects(currentResume.projects);
     return;
   }
-  const { data, error } = await supabaseClient
-    .from('work_experience')
-    .select('id, company, role, location, start_date, end_date, description, highlights, resume_bullets, source_repo, include_in_resume, sort_order')
-    .order('sort_order')
-    .order('start_date', { ascending: false });
-  if (!error && data?.length) {
-    renderExperience(data.filter((experience) => !experience.source_repo), preview?.experiences?.filter((experience) => data.some((item) => item.id === experience.id)));
-    renderProjects(data.filter((experience) => experience.source_repo && experience.include_in_resume !== false), preview?.projects);
+
+  // 1. Try Cloudflare Pages / API first
+  if (portfolioApi) {
+    try {
+      const data = await portfolioApi.experience.list();
+      if (Array.isArray(data) && data.length) {
+        renderExperience(data.filter((experience) => !experience.source_repo), preview?.experiences?.filter((experience) => data.some((item) => item.id === experience.id)));
+        renderProjects(data.filter((experience) => experience.source_repo && experience.include_in_resume !== false), preview?.projects);
+        return;
+      }
+    } catch (_) {
+      // Fall through to Supabase if API call fails
+    }
   }
+
+  // 2. Supabase fallback
+  if (supabaseClient) {
+    const { data, error } = await supabaseClient
+      .from('work_experience')
+      .select('id, company, role, location, start_date, end_date, description, highlights, resume_bullets, source_repo, include_in_resume, sort_order')
+      .order('sort_order')
+      .order('start_date', { ascending: false });
+    if (!error && data?.length) {
+      renderExperience(data.filter((experience) => !experience.source_repo), preview?.experiences?.filter((experience) => data.some((item) => item.id === experience.id)));
+      renderProjects(data.filter((experience) => experience.source_repo && experience.include_in_resume !== false), preview?.projects);
+      return;
+    }
+  }
+
+  // 3. Static fallback
+  renderExperience(currentResume.experiences);
+  renderProjects(currentResume.projects);
 };
 
 const loadSummary = async () => {
@@ -159,9 +183,25 @@ const loadSummary = async () => {
   }
   summaryTarget.textContent = currentResume.summary;
   if (!preview) return;
-  if (!supabaseClient) return;
-  const { data, error } = await supabaseClient.from('resume_profile').select('summary').eq('id', 1).maybeSingle();
-  if (!error && data?.summary) summaryTarget.textContent = data.summary;
+
+  // 1. Try Cloudflare Pages / API first
+  if (portfolioApi) {
+    try {
+      const profile = await portfolioApi.resume.get();
+      if (profile?.summary) {
+        summaryTarget.textContent = profile.summary;
+        return;
+      }
+    } catch (_) {
+      // Fall through to Supabase if API call fails
+    }
+  }
+
+  // 2. Supabase fallback
+  if (supabaseClient) {
+    const { data, error } = await supabaseClient.from('resume_profile').select('summary').eq('id', 1).maybeSingle();
+    if (!error && data?.summary) summaryTarget.textContent = data.summary;
+  }
 };
 
 loadExperience().catch(() => {});

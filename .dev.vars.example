@@ -1,0 +1,14 @@
+# Cloudflare Pages & Functions Environment Variables
+# For local development with wrangler: copy to .dev.vars (which is gitignored)
+
+ALLOWED_GITHUB_USERNAME="BB00GIE"
+
+# GitHub OAuth App credentials:
+# Create at https://github.com/settings/developers
+# - Homepage URL: https://<your-project>.pages.dev (or http://localhost:8788 locally)
+# - Authorization callback URL: https://<your-project>.pages.dev/api/auth/callback (or http://localhost:8788/api/auth/callback)
+GITHUB_CLIENT_ID="your_github_client_id"
+GITHUB_CLIENT_SECRET="your_github_client_secret"
+
+# Google Gemini API Key
+GEMINI_API_KEY="your_gemini_api_key"
