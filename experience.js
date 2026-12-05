@@ -1,3 +1,4 @@
+const portfolioApi = window.PortfolioApi;
 const supabaseConfig = window.SUPABASE_CONFIG;
 const supabaseClient = window.supabase && supabaseConfig && !supabaseConfig.url.includes('YOUR-PROJECT')
   ? window.supabase.createClient(supabaseConfig.url, supabaseConfig.anonKey)
@@ -283,7 +284,26 @@ const runGeminiPrompt = async ({ model, system, prompt, outputTokens = 2048 }) =
     return parseAiJson(rawText);
   }
 
-  // Otherwise, use the secure Supabase Edge Function (works on live GitHub Pages without exposing keys)
+  // Next, use Cloudflare Pages Functions Gemini proxy if available
+  if (portfolioApi && isAllowedEditor) {
+    try {
+      const data = await portfolioApi.gemini.generateContent({
+        model: targetModel,
+        system,
+        prompt,
+        outputTokens
+      });
+      const candidate = data && data.candidates && data.candidates[0];
+      const part = candidate && candidate.content && candidate.content.parts && candidate.content.parts[0];
+      const rawText = (part && part.text) || '';
+      return parseAiJson(rawText);
+    } catch (cfErr) {
+      if (!supabaseClient) throw cfErr;
+      console.warn('Cloudflare Gemini proxy error, trying Supabase fallback:', cfErr);
+    }
+  }
+
+  // Otherwise, fallback to Supabase Edge Function
   if (supabaseClient && currentSession) {
     const { data, error } = await supabaseClient.functions.invoke('gemini-proxy', {
       body: { model: targetModel, system, prompt, outputTokens }
@@ -577,20 +597,40 @@ const saveApprovedSummary = async (publish = false) => {
   const activeButton = publish ? publishResume : saveSummary;
   activeButton.disabled = true;
   saveSummary.disabled = true;
-  const { error } = await supabaseClient.from('resume_profile').upsert({ id: 1, summary, updated_by: currentSession.user.id, updated_at: new Date().toISOString() });
-  if (error) {
-    showSummaryMessage('The approved summary could not be saved. Run the Supabase schema first.');
-  } else {
-    const approvedBulletUpdates = generatedExperienceBullets.length ? generatedExperienceBullets : generatedProjectBullets;
-    const projectUpdates = approvedBulletUpdates.map(({ id, bullets }) => (
-      supabaseClient.from('work_experience').update({ resume_bullets: bullets }).eq('id', id)
-    ));
-    const results = await Promise.all(projectUpdates);
-    if (results.some((result) => result.error)) showSummaryMessage('Resume summary saved, but some experience bullets could not be updated.');
-    else showSummaryMessage(publish ? 'Generated resume published to the live resume page.' : 'Approved summary and experience bullets saved to your resume.');
+
+  try {
+    if (portfolioApi && isAllowedEditor) {
+      await portfolioApi.resume.updateSummary(summary);
+      const approvedBulletUpdates = generatedExperienceBullets.length ? generatedExperienceBullets : generatedProjectBullets;
+      for (const { id, bullets } of approvedBulletUpdates) {
+        await portfolioApi.experience.update(id, { resume_bullets: bullets });
+      }
+      showSummaryMessage(publish ? 'Generated resume published to the live resume page.' : 'Approved summary and experience bullets saved to your resume.');
+      activeButton.disabled = false;
+      saveSummary.disabled = false;
+      return;
+    }
+
+    if (supabaseClient) {
+      const { error } = await supabaseClient.from('resume_profile').upsert({ id: 1, summary, updated_by: currentSession.user.id, updated_at: new Date().toISOString() });
+      if (error) {
+        showSummaryMessage('The approved summary could not be saved. Run the Supabase schema first.');
+      } else {
+        const approvedBulletUpdates = generatedExperienceBullets.length ? generatedExperienceBullets : generatedProjectBullets;
+        const projectUpdates = approvedBulletUpdates.map(({ id, bullets }) => (
+          supabaseClient.from('work_experience').update({ resume_bullets: bullets }).eq('id', id)
+        ));
+        const results = await Promise.all(projectUpdates);
+        if (results.some((result) => result.error)) showSummaryMessage('Resume summary saved, but some experience bullets could not be updated.');
+        else showSummaryMessage(publish ? 'Generated resume published to the live resume page.' : 'Approved summary and experience bullets saved to your resume.');
+      }
+    }
+  } catch (err) {
+    showSummaryMessage(`Error saving summary: ${err.message}`);
+  } finally {
+    activeButton.disabled = false;
+    saveSummary.disabled = false;
   }
-  activeButton.disabled = false;
-  saveSummary.disabled = false;
 };
 
 const getResumeBullets = (value) => value.split('\n').map((item) => item.trim()).filter(Boolean);
@@ -932,9 +972,30 @@ const renderExperiences = () => {
 };
 
 const loadExperiences = async () => {
-  const { data, error } = await supabaseClient.from('work_experience').select('*').order('sort_order').order('start_date', { ascending: false });
-  if (error) throw error;
-  experiences = data || [];
+  // 1. Try Cloudflare Pages / API first
+  if (portfolioApi) {
+    try {
+      const data = await portfolioApi.experience.list();
+      if (Array.isArray(data)) {
+        experiences = data;
+        renderExperiences();
+        return;
+      }
+    } catch (_) {
+      // Fall through to Supabase
+    }
+  }
+
+  // 2. Supabase fallback
+  if (supabaseClient) {
+    const { data, error } = await supabaseClient.from('work_experience').select('*').order('sort_order').order('start_date', { ascending: false });
+    if (error) throw error;
+    experiences = data || [];
+    renderExperiences();
+    return;
+  }
+
+  experiences = [];
   renderExperiences();
 };
 
@@ -981,9 +1042,23 @@ const deleteExperience = async (id) => {
     renderExperiences();
     return;
   }
-  const { error } = await supabaseClient.from('work_experience').delete().eq('id', id);
-  if (error) { showMessage('This role could not be deleted.'); return; }
-  await loadExperiences();
+
+  try {
+    if (portfolioApi && isAllowedEditor) {
+      await portfolioApi.experience.delete(id);
+      await loadExperiences();
+      return;
+    }
+
+    if (supabaseClient) {
+      const { error } = await supabaseClient.from('work_experience').delete().eq('id', id);
+      if (error) throw error;
+      await loadExperiences();
+      return;
+    }
+  } catch (error) {
+    showMessage('This role could not be deleted.');
+  }
 };
 
 const syncExperienceEntries = async (entries, matchesEntry) => {
@@ -993,17 +1068,29 @@ const syncExperienceEntries = async (entries, matchesEntry) => {
   for (const entry of entries) {
     const matches = experiences.filter((experience) => matchesEntry(experience, entry));
     if (matches.length) {
-      const { error } = await supabaseClient.from('work_experience').update(entry).eq('id', matches[0].id);
-      if (error) throw error;
+      if (portfolioApi && isAllowedEditor) {
+        await portfolioApi.experience.update(matches[0].id, entry);
+      } else if (supabaseClient) {
+        const { error } = await supabaseClient.from('work_experience').update(entry).eq('id', matches[0].id);
+        if (error) throw error;
+      }
       updated += 1;
       for (const duplicate of matches.slice(1)) {
-        const { error: deleteError } = await supabaseClient.from('work_experience').delete().eq('id', duplicate.id);
-        if (deleteError) throw deleteError;
+        if (portfolioApi && isAllowedEditor) {
+          await portfolioApi.experience.delete(duplicate.id);
+        } else if (supabaseClient) {
+          const { error: deleteError } = await supabaseClient.from('work_experience').delete().eq('id', duplicate.id);
+          if (deleteError) throw deleteError;
+        }
         removed += 1;
       }
     } else {
-      const { error } = await supabaseClient.from('work_experience').insert(entry);
-      if (error) throw error;
+      if (portfolioApi && isAllowedEditor) {
+        await portfolioApi.experience.create(entry);
+      } else if (supabaseClient) {
+        const { error } = await supabaseClient.from('work_experience').insert(entry);
+        if (error) throw error;
+      }
       inserted += 1;
     }
   }
@@ -1027,9 +1114,18 @@ const importResumeEntries = async () => {
 };
 
 const getProjectUpdates = async () => {
-  const { data, error } = await supabaseClient.from('project_updates').select('repo_full_name, title, body').order('created_at', { ascending: false });
-  if (error) throw error;
-  return data || [];
+  if (portfolioApi) {
+    try {
+      const data = await portfolioApi.projects.list();
+      if (Array.isArray(data)) return data;
+    } catch (_) {}
+  }
+  if (supabaseClient) {
+    const { data, error } = await supabaseClient.from('project_updates').select('repo_full_name, title, body').order('created_at', { ascending: false });
+    if (error) throw error;
+    return data || [];
+  }
+  return [];
 };
 
 const getRepositoryPrefix = (fullName) => {
@@ -1152,8 +1248,12 @@ const removeUnavailableRepositoryEntries = async (repos) => {
     return repositoryName.indexOf('BB00GIE/') === 0 && !publicRepositoryPrefixes.has(repositoryName);
   });
   for (const entry of unavailableEntries) {
-    const { error } = await supabaseClient.from('work_experience').delete().eq('id', entry.id);
-    if (error) throw error;
+    if (portfolioApi && isAllowedEditor) {
+      await portfolioApi.experience.delete(entry.id);
+    } else if (supabaseClient) {
+      const { error } = await supabaseClient.from('work_experience').delete().eq('id', entry.id);
+      if (error) throw error;
+    }
   }
   return unavailableEntries.length;
 };
@@ -1211,35 +1311,70 @@ const updateAuthUi = async (session) => {
     }
     return;
   }
+
+  // 1. Check Cloudflare Pages session
+  if (portfolioApi) {
+    try {
+      const me = await portfolioApi.auth.getMe();
+      if (me.authenticated && me.user) {
+        currentSession = { user: me.user };
+        isAllowedEditor = Boolean(me.isAllowedAuthor);
+        authStatus.textContent = `Signed in as ${me.user.login || me.user.name || 'your account'}.`;
+        signIn.hidden = true;
+        signOut.hidden = false;
+        if (!isAllowedEditor) {
+          if (openNewRole) openNewRole.hidden = true;
+          if (toggleTools) toggleTools.hidden = true;
+          if (experienceToolsBar) experienceToolsBar.hidden = true;
+          if (summaryGenerator) summaryGenerator.hidden = true;
+          closeDrawer();
+          accessMessage.hidden = false;
+          accessMessage.textContent = 'You can view this record, but only Brandon can update it.';
+        } else {
+          accessMessage.hidden = true;
+          if (openNewRole) openNewRole.hidden = false;
+          if (toggleTools) toggleTools.hidden = false;
+          if (experienceToolsBar) experienceToolsBar.hidden = true;
+          if (summaryGenerator) summaryGenerator.hidden = true;
+        }
+        try { await loadExperiences(); } catch (loadError) { showMessage('Saved experience could not load right now.'); }
+        return;
+      }
+    } catch (_) {
+      // Fall through to Supabase
+    }
+  }
+
+  // 2. Supabase auth handling
   if (!session) {
-    authStatus.textContent = supabaseClient ? 'Public experience record. Sign in to manage it.' : 'Supabase is not configured yet.';
-    signIn.hidden = !supabaseClient;
+    authStatus.textContent = (portfolioApi || supabaseClient) ? 'Public experience record. Sign in to manage it.' : 'Backend is not configured yet.';
+    signIn.hidden = false;
     signOut.hidden = true;
     if (openNewRole) openNewRole.hidden = true;
     if (toggleTools) toggleTools.hidden = true;
     if (experienceToolsBar) experienceToolsBar.hidden = true;
     if (summaryGenerator) summaryGenerator.hidden = true;
     closeDrawer();
-    if (supabaseClient) {
-      try { await loadExperiences(); } catch (loadError) { showMessage('Saved experience could not load right now.'); }
-    }
+    try { await loadExperiences(); } catch (loadError) { showMessage('Saved experience could not load right now.'); }
     return;
   }
   signIn.hidden = true;
   signOut.hidden = false;
   const username = session.user.user_metadata && session.user.user_metadata.user_name ? session.user.user_metadata.user_name : (session.user.email || 'your account');
   authStatus.textContent = `Signed in as ${username}.`;
-  const { data: allowedAuthor, error } = await supabaseClient.from('allowed_authors').select('user_id').eq('user_id', session.user.id).eq('github_username', 'BB00GIE').maybeSingle();
-  if (error || !allowedAuthor) {
-    if (openNewRole) openNewRole.hidden = true;
-    if (toggleTools) toggleTools.hidden = true;
-    if (experienceToolsBar) experienceToolsBar.hidden = true;
-    if (summaryGenerator) summaryGenerator.hidden = true;
-    closeDrawer();
-    accessMessage.hidden = false;
-    accessMessage.textContent = error ? 'Access could not be checked. Run the Supabase schema first.' : 'You can view this record, but only Brandon can update it.';
-    try { await loadExperiences(); } catch (loadError) { showMessage('Saved experience could not load right now.'); }
-    return;
+  if (supabaseClient) {
+    const { data: allowedAuthor, error } = await supabaseClient.from('allowed_authors').select('user_id').eq('user_id', session.user.id).eq('github_username', 'BB00GIE').maybeSingle();
+    if (error || !allowedAuthor) {
+      if (openNewRole) openNewRole.hidden = true;
+      if (toggleTools) toggleTools.hidden = true;
+      if (experienceToolsBar) experienceToolsBar.hidden = true;
+      if (summaryGenerator) summaryGenerator.hidden = true;
+      closeDrawer();
+      accessMessage.hidden = false;
+      accessMessage.textContent = error ? 'Access could not be checked. Run the Supabase schema first.' : 'You can view this record, but only Brandon can update it.';
+      try { await loadExperiences(); } catch (loadError) { showMessage('Saved experience could not load right now.'); }
+      return;
+    }
   }
   isAllowedEditor = true;
   accessMessage.hidden = true;
@@ -1251,11 +1386,22 @@ const updateAuthUi = async (session) => {
 };
 
 if (signIn) { signIn.addEventListener('click', async () => {
-  await supabaseClient.auth.signInWithOAuth({ provider: 'github', options: { redirectTo: window.location.href } });
+  if (portfolioApi) {
+    portfolioApi.auth.signIn();
+    return;
+  }
+  if (supabaseClient) {
+    await supabaseClient.auth.signInWithOAuth({ provider: 'github', options: { redirectTo: window.location.href } });
+  }
 }); }
 
 if (signOut) { signOut.addEventListener('click', async () => {
-  await supabaseClient.auth.signOut();
+  if (portfolioApi) {
+    await portfolioApi.auth.signOut();
+  }
+  if (supabaseClient) {
+    await supabaseClient.auth.signOut();
+  }
   updateAuthUi(null);
 }); }
 
@@ -1375,18 +1521,51 @@ if (experienceForm) { experienceForm.addEventListener('submit', async (event) =>
     showMessage('Role saved locally in demo mode.');
     return;
   }
-  const query = editingExperience
-    ? supabaseClient.from('work_experience').update(payload).eq('id', editingExperience.id)
-    : supabaseClient.from('work_experience').insert(payload);
-  const { error } = await query;
-  if (error) { showMessage('The role could not be saved. Check the dates and try again.'); return; }
-  resetForm();
-  await loadExperiences();
+
+  try {
+    if (portfolioApi && isAllowedEditor) {
+      if (editingExperience) {
+        await portfolioApi.experience.update(editingExperience.id, payload);
+      } else {
+        await portfolioApi.experience.create(payload);
+      }
+      resetForm();
+      await loadExperiences();
+      return;
+    }
+
+    if (supabaseClient) {
+      const query = editingExperience
+        ? supabaseClient.from('work_experience').update(payload).eq('id', editingExperience.id)
+        : supabaseClient.from('work_experience').insert(payload);
+      const { error } = await query;
+      if (error) { showMessage('The role could not be saved. Check the dates and try again.'); return; }
+      resetForm();
+      await loadExperiences();
+      return;
+    }
+  } catch (err) {
+    showMessage('The role could not be saved. Check the fields and try again.');
+    return;
+  }
 }); }
 
-if (supabaseClient) {
-  supabaseClient.auth.getSession().then(({ data }) => updateAuthUi(data.session));
-  supabaseClient.auth.onAuthStateChange((_event, session) => updateAuthUi(session));
-} else {
-  updateAuthUi(null);
-}
+// Initialize authentication
+(async () => {
+  if (portfolioApi) {
+    try {
+      const me = await portfolioApi.auth.getMe();
+      if (me.authenticated) {
+        await updateAuthUi(null);
+        return;
+      }
+    } catch (_) {}
+  }
+
+  if (supabaseClient) {
+    supabaseClient.auth.getSession().then(({ data }) => updateAuthUi(data.session));
+    supabaseClient.auth.onAuthStateChange((_event, session) => updateAuthUi(session));
+  } else {
+    updateAuthUi(null);
+  }
+})();
